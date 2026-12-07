@@ -2,7 +2,7 @@ use alvr_common::{error, info};
 use app_dirs2::{AppDataType, AppInfo};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{fs, net::IpAddr, path::PathBuf};
 
 fn config_path() -> PathBuf {
     app_dirs2::app_root(
@@ -20,6 +20,15 @@ fn config_path() -> PathBuf {
 pub struct Config {
     pub hostname: String,
     pub protocol_id: String,
+    // The streamer of the last connection: announced to first after a start (sockets.rs). With
+    // a default, so a config from before still reads (else it would get a new hostname and the
+    // streamer would not know the headset any more).
+    #[serde(default)]
+    pub last_server_ip: Option<IpAddr>,
+    // Whether that connection went over Wi-Fi (else a wired interface): after the last streamer,
+    // the search stays on this kind of network (sockets.rs) until a "Rescan" picks the other.
+    #[serde(default)]
+    pub last_server_wifi: Option<bool>,
 }
 
 impl Default for Config {
@@ -35,6 +44,8 @@ impl Default for Config {
                 rng.random_range(0..10),
             ),
             protocol_id: alvr_common::protocol_id(),
+            last_server_ip: None,
+            last_server_wifi: None,
         }
     }
 }

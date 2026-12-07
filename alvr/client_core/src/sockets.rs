@@ -9,6 +9,14 @@ use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 // (2026-09-22). About three seconds for a streamer on the cable to answer before Wi-Fi is tried.
 const WIRED_ONLY_ROUNDS: u32 = 6;
 
+// Rounds spent announcing only to the streamer of the last connection (Config::last_server_ip,
+// unicast from the interface on its subnet) before searching: it answers within a round when it
+// runs, so about three seconds. Only in the automatic mode: a "Rescan" searches anew. After them
+// the automatic search stays on the kind of network the last connection went over
+// (Config::last_server_wifi), until a "Rescan" picks one; without a last connection it searches
+// wired first, then Wi-Fi too.
+const LAST_SERVER_ROUNDS: u32 = 6;
+
 // Where to announce (alvr_set_announce_interfaces, the app's "Rescan" buttons): automatic (wired
 // first, then Wi-Fi as above), wired interfaces only, or Wi-Fi only. Read in every round.
 pub const ANNOUNCE_AUTO: u8 = 0;
@@ -19,6 +27,7 @@ pub static ANNOUNCE_INTERFACES: std::sync::atomic::AtomicU8 = std::sync::atomic:
 struct Interface {
     name: String,
     address: Ipv4Addr,
+    netmask: Ipv4Addr,
     broadcast: Ipv4Addr,
     socket: UdpSocket,
 }
@@ -35,10 +44,13 @@ pub struct AnnouncerSocket {
     packet: [u8; 56],
     interfaces: Vec<Interface>,
     rounds: u32,
+    last_server: Option<Ipv4Addr>,
+    last_server_rounds: u32, // rounds announced to it only
+    last_server_wifi: Option<bool>,
 }
 
 impl AnnouncerSocket {
-    pub fn new(hostname: &str) -> Result<Self> {
+    pub fn new(hostname: &str, last_server: Option<IpAddr>, last_server_wifi: Option<bool>) -> Result<Self> {
         let mut packet = [0; 56];
         packet[0..ALVR_NAME.len()].copy_from_slice(ALVR_NAME.as_bytes());
         packet[16..24].copy_from_slice(&alvr_common::protocol_id_u64().to_le_bytes());
@@ -48,7 +60,52 @@ impl AnnouncerSocket {
             packet,
             interfaces: vec![],
             rounds: 0,
+            last_server: match last_server {
+                Some(IpAddr::V4(address)) => Some(address),
+                _ => None,
+            },
+            last_server_rounds: 0,
+            last_server_wifi,
         })
+    }
+
+    // Whether the interface with this address is the Wi-Fi one (None: not one announced on).
+    pub fn is_wifi_address(&self, address: IpAddr) -> Option<bool> {
+        let IpAddr::V4(address) = address else {
+            return None;
+        };
+        self.interfaces.iter().find(|i| i.address == address).map(|i| i.is_wifi())
+    }
+
+    // The first rounds after a start: the announcement only to the streamer of the last
+    // connection, from the interface whose subnet it is on. False when that is not (or no longer)
+    // the case: then the search as before.
+    fn announce_last_server(&mut self) -> bool {
+        let Some(server) = self.last_server else {
+            return false;
+        };
+        if ANNOUNCE_INTERFACES.load(std::sync::atomic::Ordering::Relaxed) != ANNOUNCE_AUTO
+            || self.last_server_rounds >= LAST_SERVER_ROUNDS
+        {
+            return false;
+        }
+        let on_subnet = |i: &&Interface| u32::from(i.address) & u32::from(i.netmask) == u32::from(server) & u32::from(i.netmask);
+        let Some(interface) = self.interfaces.iter().find(on_subnet) else {
+            info!("The last streamer ({server}) is on none of the networks here: searching");
+            self.last_server_rounds = LAST_SERVER_ROUNDS;
+            return false;
+        };
+        if self.last_server_rounds == 0 {
+            info!("Announcing to the last streamer first: {server} over {}", interface.name);
+        }
+        self.last_server_rounds += 1;
+        if let Err(e) = interface.socket.send_to(&self.packet, (server, CONTROL_PORT)) {
+            warn!("Cannot announce to {server}: {e}");
+        }
+        if self.last_server_rounds == LAST_SERVER_ROUNDS {
+            info!("The last streamer ({server}) did not answer: searching");
+        }
+        true
     }
 
     // One announcement round. Each interface gets its own socket bound to its own address and
@@ -57,9 +114,21 @@ impl AnnouncerSocket {
     // after WIRED_ONLY_ROUNDS rounds without a streamer answering.
     pub fn announce_broadcast(&mut self) -> Result<()> {
         self.refresh_interfaces();
+        if self.announce_last_server() {
+            return Ok(());
+        }
         self.rounds += 1;
 
-        let mode = ANNOUNCE_INTERFACES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut mode = ANNOUNCE_INTERFACES.load(std::sync::atomic::Ordering::Relaxed);
+        if mode == ANNOUNCE_AUTO {
+            if let Some(wifi) = self.last_server_wifi {
+                // The kind of network of the last connection only.
+                if self.rounds == 1 {
+                    info!("Searching on {} only, as the last connection (a Rescan picks the other)", if wifi { "Wi-Fi" } else { "wired interfaces" });
+                }
+                mode = if wifi { ANNOUNCE_WIFI } else { ANNOUNCE_WIRED };
+            }
+        }
         let has_wired = self.interfaces.iter().any(|i| !i.is_wifi());
         let wifi_too = match mode {
             ANNOUNCE_WIRED => false,
@@ -100,7 +169,7 @@ impl AnnouncerSocket {
     fn refresh_interfaces(&mut self) {
         let current = list_broadcast_interfaces();
         let unchanged = current.len() == self.interfaces.len()
-            && current.iter().all(|(name, address, broadcast)| {
+            && current.iter().all(|(name, address, _, broadcast)| {
                 self.interfaces.iter().any(|i| {
                     &i.name == name && i.address == *address && i.broadcast == *broadcast
                 })
@@ -110,7 +179,7 @@ impl AnnouncerSocket {
         }
 
         self.interfaces.clear();
-        for (name, address, broadcast) in current {
+        for (name, address, netmask, broadcast) in current {
             match UdpSocket::bind((IpAddr::V4(address), CONTROL_PORT)).and_then(|socket| {
                 socket.set_broadcast(true)?;
                 Ok(socket)
@@ -120,6 +189,7 @@ impl AnnouncerSocket {
                     self.interfaces.push(Interface {
                         name,
                         address,
+                        netmask,
                         broadcast,
                         socket,
                     });
@@ -132,10 +202,10 @@ impl AnnouncerSocket {
     }
 }
 
-// (name, address, broadcast address) of every interface that is up, not loopback, can broadcast
-// and has an IPv4 address.
+// (name, address, netmask, broadcast address) of every interface that is up, not loopback, can
+// broadcast and has an IPv4 address.
 #[cfg(unix)]
-fn list_broadcast_interfaces() -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
+fn list_broadcast_interfaces() -> Vec<(String, Ipv4Addr, Ipv4Addr, Ipv4Addr)> {
     use std::ffi::CStr;
 
     let mut result = vec![];
@@ -169,7 +239,7 @@ fn list_broadcast_interfaces() -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
         let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
             .to_string_lossy()
             .into_owned();
-        result.push((name, address, broadcast));
+        result.push((name, address, netmask, broadcast));
     }
     unsafe { libc::freeifaddrs(addrs) };
     result
@@ -177,9 +247,9 @@ fn list_broadcast_interfaces() -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
 
 // Other platforms: the previous behaviour, one announcement from the default interface.
 #[cfg(not(unix))]
-fn list_broadcast_interfaces() -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
+fn list_broadcast_interfaces() -> Vec<(String, Ipv4Addr, Ipv4Addr, Ipv4Addr)> {
     match alvr_system_info::local_ip() {
-        IpAddr::V4(address) => vec![("default".into(), address, Ipv4Addr::BROADCAST)],
+        IpAddr::V4(address) => vec![("default".into(), address, Ipv4Addr::new(255, 255, 255, 0), Ipv4Addr::BROADCAST)],
         IpAddr::V6(_) => vec![],
     }
 }

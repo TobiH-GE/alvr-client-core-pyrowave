@@ -222,6 +222,7 @@ dependencies = [
  "android_logger",
  "app_dirs2",
  "env_logger",
+ "libc",
  "mdns-sd",
  "ndk 0.9.0",
  "ndk-context",

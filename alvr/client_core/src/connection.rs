@@ -155,7 +155,8 @@ fn connection_pipeline(
 
     let (mut proto_control_socket, server_ip) = {
         let config = Config::load();
-        let mut announcer_socket = AnnouncerSocket::new(&config.hostname).to_con()?;
+        let mut announcer_socket =
+            AnnouncerSocket::new(&config.hostname, config.last_server_ip, config.last_server_wifi).to_con()?;
         let listener_socket =
             alvr_sockets::get_server_listener(HANDSHAKE_ACTION_TIMEOUT).to_con()?;
 
@@ -178,6 +179,19 @@ fn connection_pipeline(
                 PeerType::Server(&listener_socket),
             ) {
                 *CONNECTED_LOCAL_IP.write() = pair.0.local_ip();
+                // The streamer to announce to first next time (the app's data, session.json).
+                // ... and the kind of network it was reached over, which the search stays on.
+                let wifi = pair.0.local_ip().and_then(|ip| announcer_socket.is_wifi_address(ip));
+                let mut stored = Config::load();
+                if stored.last_server_ip != Some(pair.1) || (wifi.is_some() && stored.last_server_wifi != wifi) {
+                    info!("Streamer {} kept as the one to try first ({})", pair.1,
+                          match wifi { Some(true) => "Wi-Fi", Some(false) => "wired", None => "network unknown" });
+                    stored.last_server_ip = Some(pair.1);
+                    if wifi.is_some() {
+                        stored.last_server_wifi = wifi;
+                    }
+                    stored.store();
+                }
                 set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
                 break pair;
             }

@@ -630,6 +630,51 @@ impl StreamSocket {
             return alvr_common::try_again();
         };
 
+        // A whole packet in one datagram (every PyroWave packet, ~180,000 a second): straight to
+        // the queue. The bookkeeping of packets in pieces below allocated a set of shard indices
+        // and went through the map of packets in progress for each of them.
+        if datagram && shard_recv_state_mut.shards_count == 1 {
+            let buffer = components.used_buffer_receiver.try_recv().ok().or_else(|| {
+                // As below: a packet in progress that will not complete gives its buffer.
+                let idx = *components.in_progress_packets.iter().next()?.0;
+                Some(components.in_progress_packets.remove(&idx).unwrap().buffer)
+            });
+            if let Some(mut buffer) = buffer {
+                let len = shard_recv_state_mut.shard_length;
+                if buffer.len() < len {
+                    buffer.resize(len, 0);
+                }
+                // The prefix is not needed (ReceiverData::get starts after it).
+                buffer[SHARD_PREFIX_SIZE..len]
+                    .copy_from_slice(&self.datagram_scratch[SHARD_PREFIX_SIZE..len]);
+                components
+                    .packet_queue
+                    .send(ReconstructedPacket {
+                        index: shard_recv_state_mut.packet_index,
+                        buffer,
+                        size: len,
+                    })
+                    .ok();
+                // Packets in pieces older than this one will not complete any more.
+                if !components.in_progress_packets.is_empty() {
+                    let index = shard_recv_state_mut.packet_index;
+                    let stale = components
+                        .in_progress_packets
+                        .keys()
+                        .filter(|idx| wrapping_cmp(**idx, index) == Ordering::Less)
+                        .copied()
+                        .collect::<Vec<_>>();
+                    for idx in stale {
+                        let packet = components.in_progress_packets.remove(&idx).unwrap();
+                        components.used_buffer_sender.send(packet.buffer).ok();
+                    }
+                }
+            }
+            // Without a free buffer the packet is dropped, as below (the stream's thread is behind).
+            self.shard_recv_state = None;
+            return Ok(());
+        }
+
         let in_progress_packet = if shard_recv_state_mut.should_discard {
             &mut components.discarded_shards_sink
         } else if let Some(packet) = components
